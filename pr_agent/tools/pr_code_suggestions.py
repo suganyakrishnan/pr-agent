@@ -28,7 +28,8 @@ from pr_agent.git_providers.git_provider import get_main_pr_language, GitProvide
 from pr_agent.log import get_logger
 from pr_agent.servers.help import HelpMessage
 from pr_agent.tools.pr_description import insert_br_after_x_chars
-
+from pr_agent.custom_handlers.Jira_zypher_handler import JiraTestCaseHandler
+from pr_agent.custom_handlers.coding_standards_handler import Coding_standards_Handler
 
 class PRCodeSuggestions:
     def __init__(self, pr_url: str, cli_mode=False, args: list = None,
@@ -80,7 +81,11 @@ class PRCodeSuggestions:
             "focus_only_on_problems": get_settings().get("pr_code_suggestions.focus_only_on_problems", False),
             "date": datetime.now().strftime('%Y-%m-%d'),
             'duplicate_prompt_examples': get_settings().config.get('duplicate_prompt_examples', False),
+            "coding_standards": {"title": "", "body_value": "", "status": ""}, # Will be populated later if available
+
         }
+        if "jira_test_cases" not in self.vars:
+            self.vars["jira_test_cases"] = []
 
         if get_settings().pr_code_suggestions.get("decouple_hunks", True):
             self.pr_code_suggestions_prompt_system = get_settings().pr_code_suggestions_prompt.system
@@ -103,6 +108,27 @@ class PRCodeSuggestions:
             if not self.git_provider.get_files():
                 get_logger().info(f"PR has no files: {self.pr_url}, skipping code suggestions")
                 return None
+
+            # --- Add JIRA block here ---
+            try:
+                jira_handler = JiraTestCaseHandler(self.git_provider.get_pr_url())
+                jira_cases = await jira_handler.handle()
+                self.vars["jira_test_cases"] = jira_cases
+                get_logger().info(f"JIRA test cases for PR: {self.vars['jira_test_cases']}")
+            except Exception as e:
+                get_logger().error(f"Failed to fetch JIRA test cases for code suggestions: {e}")
+                self.vars["jira_test_cases"] = []
+            # --- End of block ---
+
+            # Coding standards handling
+            try:
+                coding_standards_handler = Coding_standards_Handler()
+                coding_standards = await coding_standards_handler.fetch_configured_content()
+                # Add to self.vars so it can be used in the prompt
+                self.vars["coding_standards"] = coding_standards
+            except Exception as e:
+                get_logger().error(f"Failed to fetch coding standards for prompt: {e}")
+                self.vars["coding_standards"] = {"title": "No coding standards found", "body_value": "", "status": "error"}
 
             get_logger().info('Generating code suggestions for PR...')
             relevant_configs = {'pr_code_suggestions': dict(get_settings().pr_code_suggestions),
@@ -614,13 +640,11 @@ class PRCodeSuggestions:
                     break
             if original_initial_line:
                 suggested_initial_line = new_code_snippet.splitlines()[0]
-                original_initial_spaces = len(original_initial_line) - len(original_initial_line.lstrip()) # lstrip works both for spaces and tabs
+                original_initial_spaces = len(original_initial_line) - len(original_initial_line.lstrip())
                 suggested_initial_spaces = len(suggested_initial_line) - len(suggested_initial_line.lstrip())
                 delta_spaces = original_initial_spaces - suggested_initial_spaces
                 if delta_spaces > 0:
-                    # Detect indentation character from original line
-                    indent_char = '\t' if original_initial_line.startswith('\t') else ' '
-                    new_code_snippet = textwrap.indent(new_code_snippet, delta_spaces * indent_char).rstrip('\n')
+                    new_code_snippet = textwrap.indent(new_code_snippet, delta_spaces * " ").rstrip('\n')
         except Exception as e:
             get_logger().error(f"Error when dedenting code snippet for file {relevant_file}, error: {e}")
 
@@ -821,9 +845,16 @@ class PRCodeSuggestions:
                 pr_body += f"""<tr><td rowspan={num_suggestions}>{label.capitalize()}</td>\n"""
                 for i, suggestion in enumerate(suggestions):
 
-                    relevant_file = suggestion['relevant_file'].strip()
-                    relevant_lines_start = int(suggestion['relevant_lines_start'])
-                    relevant_lines_end = int(suggestion['relevant_lines_end'])
+                    relevant_file = suggestion.get('relevant_file', '').strip()
+                    
+                    # Check if the required keys exist, use default values if not
+                    if 'relevant_lines_start' not in suggestion or 'relevant_lines_end' not in suggestion:
+                        get_logger().warning(f"Suggestion missing required line information, using default values: {suggestion.get('one_sentence_summary', '')}")
+                        relevant_lines_start = 1
+                        relevant_lines_end = 1
+                    else:
+                        relevant_lines_start = int(suggestion['relevant_lines_start'])
+                        relevant_lines_end = int(suggestion['relevant_lines_end'])
                     range_str = ""
                     if relevant_lines_start == relevant_lines_end:
                         range_str = f"[{relevant_lines_start}]"
@@ -927,7 +958,10 @@ class PRCodeSuggestions:
                          'num_code_suggestions': len(suggestion_list),
                          'prev_suggestions_str': prev_suggestions_str,
                          "is_ai_metadata": get_settings().get("config.enable_ai_metadata", False),
-                         'duplicate_prompt_examples': get_settings().config.get('duplicate_prompt_examples', False)}
+                         'duplicate_prompt_examples': get_settings().config.get('duplicate_prompt_examples', False),
+                         'jira_test_cases': self.vars.get('jira_test_cases', []),
+                         'coding_standards': self.vars.get('coding_standards', {"title": "", "body_value": "", "status": ""})
+                        }
             environment = Environment(undefined=StrictUndefined)
 
             if dedicated_prompt:

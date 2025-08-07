@@ -28,7 +28,7 @@ from pr_agent.servers.help import HelpMessage
 from pr_agent.tools.ticket_pr_compliance_check import (
     extract_and_cache_pr_tickets, extract_ticket_links_from_pr_description,
     extract_tickets)
-
+from pr_agent.custom_handlers.Jira_zypher_handler import JiraTestCaseHandler
 
 class PRDescription:
     def __init__(self, pr_url: str, args: list = None,
@@ -59,7 +59,6 @@ class PRDescription:
 
         # Initialize the variables dictionary
         self.COLLAPSIBLE_FILE_LIST_THRESHOLD = get_settings().pr_description.get("collapsible_file_list_threshold", 8)
-        enable_pr_diagram = get_settings().pr_description.get("enable_pr_diagram", False) and self.git_provider.is_supported("gfm_markdown") # github and gitlab support gfm_markdown
         self.vars = {
             "title": self.git_provider.pr.title,
             "branch": self.git_provider.get_pr_branch(),
@@ -74,8 +73,10 @@ class PRDescription:
             "related_tickets": "",
             "include_file_summary_changes": len(self.git_provider.get_diff_files()) <= self.COLLAPSIBLE_FILE_LIST_THRESHOLD,
             "duplicate_prompt_examples": get_settings().config.get("duplicate_prompt_examples", False),
-            "enable_pr_diagram": enable_pr_diagram,
+            "enable_pr_diagram": get_settings().pr_description.get("enable_pr_diagram", False),
         }
+        if "jira_test_cases" not in self.vars:
+            self.vars["jira_test_cases"] = []
 
         self.user_description = self.git_provider.get_user_description()
 
@@ -100,6 +101,19 @@ class PRDescription:
             get_logger().debug("Relevant configs", artifact=relevant_configs)
             if get_settings().config.publish_output and not get_settings().config.get('is_auto_command', False):
                 self.git_provider.publish_comment("Preparing PR description...", is_temporary=True)
+
+            # JIRA test cases handling
+            try:
+                jira_handler = JiraTestCaseHandler(self.git_provider.get_pr_url())
+                jira_cases = await jira_handler.handle()
+                # Add to self.vars so it can be used in the prompt
+                self.vars["jira_test_cases"] = jira_cases
+                get_logger().info("JIRA test cases found", artifact=jira_cases)
+            except Exception as e:
+                get_logger().error(f"Failed to fetch JIRA test cases for prompt: {e}")
+            # Always ensure it's present, even if not fetched above
+            if "jira_test_cases" not in self.vars:
+                self.vars["jira_test_cases"] = []
 
             # ticket extraction if exists
             await extract_and_cache_pr_tickets(self.git_provider, self.vars)
@@ -128,7 +142,7 @@ class PRDescription:
                 pr_title, pr_body, changes_walkthrough, pr_file_changes = self._prepare_pr_answer()
                 if not self.git_provider.is_supported(
                         "publish_file_comments") or not get_settings().pr_description.inline_file_summary:
-                    pr_body += "\n\n" + changes_walkthrough + "___\n\n"
+                    pr_body += "\n\n" + changes_walkthrough
             get_logger().debug("PR output", artifact={"title": pr_title, "body": pr_body})
 
             # Add help text if gfm_markdown is supported
@@ -141,7 +155,7 @@ class PRDescription:
                     pr_body += ('\n\n___\n\n> <details> <summary>  Need help?</summary><li>Type <code>/help how to ...</code> '
                                 'in the comments thread for any questions about PR-Agent usage.</li><li>Check out the '
                                 '<a href="https://qodo-merge-docs.qodo.ai/usage-guide/">documentation</a> '
-                                'for more information.</li></details>')
+                                        'for more information.</li></details>')
                 else: # gitlab
                     pr_body += ("\n\n___\n\n<details><summary>Need help?</summary>- Type <code>/help how to ...</code> in the comments "
                                 "thread for any questions about PR-Agent usage.<br>- Check out the "
@@ -152,6 +166,7 @@ class PRDescription:
             # Output the relevant configurations if enabled
             if get_settings().get('config', {}).get('output_relevant_configurations', False):
                 pr_body += show_relevant_configurations(relevant_section='pr_description')
+
 
             if get_settings().config.publish_output:
 
@@ -169,7 +184,7 @@ class PRDescription:
 
                 # publish description
                 if get_settings().pr_description.publish_description_as_comment:
-                    full_markdown_description = f"## Title\n\n{pr_title.strip()}\n\n___\n{pr_body}"
+                    full_markdown_description = f"## Title\n\n{pr_title}\n\n___\n{pr_body}"
                     if get_settings().pr_description.publish_description_as_comment_persistent:
                         self.git_provider.publish_persistent_comment(full_markdown_description,
                                                                      initial_header="## Title",
@@ -179,7 +194,7 @@ class PRDescription:
                     else:
                         self.git_provider.publish_comment(full_markdown_description)
                 else:
-                    self.git_provider.publish_description(pr_title.strip(), pr_body)
+                    self.git_provider.publish_description(pr_title, pr_body)
 
                     # publish final update message
                     if (get_settings().pr_description.final_update_message and not get_settings().config.get('is_auto_command', False)):
@@ -331,8 +346,7 @@ class PRDescription:
             else:
                 original_prediction_dict = original_prediction_loaded
             if original_prediction_dict:
-                files = original_prediction_dict.get('pr_files', [])
-                filenames_predicted = [file.get('filename', '').strip() for file in files if isinstance(file, dict)]
+                filenames_predicted = [file.get('filename', '').strip() for file in original_prediction_dict.get('pr_files', [])]
             else:
                 filenames_predicted = []
 
@@ -459,6 +473,54 @@ class PRDescription:
             self.data['labels'] = self.data.pop('labels')
         if 'description' in self.data:
             self.data['description'] = self.data.pop('description')
+        # Special handling for jira_test_cases to prevent duplication
+        # If we have jira_test_cases from both the AI prediction and the JiraTestCaseHandler,
+        # prioritize the ones from the handler (self.vars) as they're more reliable
+        if self.vars.get("jira_test_cases") and len(self.vars["jira_test_cases"]) > 0:
+            # Use the ones from the handler
+#            self.data['jira_test_cases'] = self.vars["jira_test_cases"]
+            # We've replaced any AI prediction with handler data, no need to pop
+            # Use the ones from the handler, but first check for duplicates by key
+            existing_keys = set()
+            deduplicated_cases = []
+            
+            # Get existing test cases from the data if any
+            if 'jira_test_cases' in self.data and isinstance(self.data['jira_test_cases'], list):
+                for case in self.data['jira_test_cases']:
+                    if isinstance(case, dict):
+                        key = case.get('key', case.get('test_case_id', ''))
+                        if key and key not in existing_keys:
+                            existing_keys.add(key)
+                            deduplicated_cases.append(case)
+            
+            # Add handler cases if they're not duplicates
+            for case in self.vars["jira_test_cases"]:
+                if isinstance(case, dict):
+                    key = case.get('key', case.get('test_case_id', ''))
+                    if key and key not in existing_keys:
+                        existing_keys.add(key)
+                        deduplicated_cases.append(case)
+                else:
+                    deduplicated_cases.append(case)
+                    
+            self.data['jira_test_cases'] = deduplicated_cases
+            get_logger().debug(f"Added {len(deduplicated_cases)} deduplicated JIRA test cases")
+ 
+        elif 'jira_test_cases' in self.data:
+            # No cases from handler, but still deduplicate any AI-provided cases
+            existing_keys = set()
+            deduplicated_cases = []
+            
+            for case in self.data['jira_test_cases']:
+                if isinstance(case, dict):
+                    key = case.get('key', case.get('test_case_id', ''))
+                    if key and key not in existing_keys:
+                        existing_keys.add(key)
+                        deduplicated_cases.append(case)
+                else:
+                    deduplicated_cases.append(case)
+            
+            self.data['jira_test_cases'] = deduplicated_cases
         if 'changes_diagram' in self.data:
             changes_diagram = self.data.pop('changes_diagram').strip()
             if changes_diagram.startswith('```'):
@@ -467,6 +529,12 @@ class PRDescription:
                 self.data['changes_diagram'] = '\n'+ changes_diagram
         if 'pr_files' in self.data:
             self.data['pr_files'] = self.data.pop('pr_files')
+
+        # Final debug log to see what's in self.data
+        get_logger().debug(f"Final self.data keys: {list(self.data.keys())}")
+        if 'jira_test_cases' in self.data:
+            get_logger().debug(f"Final JIRA test cases in self.data: {self.data['jira_test_cases']}")
+
 
     def _prepare_labels(self) -> List[str]:
         pr_labels = []
@@ -527,6 +595,110 @@ class PRDescription:
             summary = f"{ai_header}{ai_summary}"
             body = body.replace('pr_agent:summary', summary)
 
+        # Handle test cases if present
+        jira_test_cases = self.data.get('jira_test_cases')
+        get_logger().debug(f"Processing JIRA test cases in _prepare_pr_answer_with_markers: {jira_test_cases}")
+#        if jira_test_cases:
+#           if isinstance(jira_test_cases, list):  # Only process if there are actual test cases
+#                test_cases_formatted = []
+#                for case in jira_test_cases:
+#                    if isinstance(case, dict):
+                        # Get key and name, using test_case_id as fallback for key
+#                        test_key = case.get('key', case.get('test_case_id', ''))
+#                        name = case.get('name', '')
+#                        source = case.get('source', 'unknown').title()
+                        # Create a minimal representation of each test case
+#                        case_str = f"- **{test_key}** ({source}): {name}"
+
+#                        if 'objective' in case:
+#                            case_str += f"**Objective:** {case.get('objective')}\n\n"
+                        # Add objective if available (keep it brief - limit to 200 chars)
+#                        if 'objective' in case:
+#                            objective = str(case.get('objective'))
+                            # Limit objective length and clean up formatting
+#                            if len(objective) > 200:
+#                                objective = objective[:200] + "..."
+#                            case_str += f"\n  - Objective: {objective}"
+
+
+#                        test_cases_formatted.append(case_str)
+ #                   else:
+  #                      test_cases_formatted.append(str(case).rstrip())
+                
+#                jira_content = '\n\n'.join(test_cases_formatted)
+#                jira_content = f"{ai_header}{jira_content}"
+                # Replace the marker if it exists, otherwise append to the body
+#                if re.search(r'<!--\s*pr_agent:jira_test_cases\s*-->', body) or 'pr_agent:jira_test_cases' in body:
+#                    body = body.replace('pr_agent:jira_test_cases', jira_content)
+#                else:
+                    # Add test cases section if marker doesn't exist
+#                    body += f"\n\n### **Test Cases**\n\n{jira_content}"
+
+                
+                # Check if the body already contains a Test Cases section to avoid duplication
+#                if re.search(r'### \*\*Test Cases\*\*', body):
+#                    get_logger().debug(f"Test Cases section already exists, skipping addition")
+                # Replace the marker if it exists
+#                elif re.search(r'<!--\s*pr_agent:jira_test_cases\s*-->', body) or 'pr_agent:jira_test_cases' in body:
+#                    body = body.replace('pr_agent:jira_test_cases', jira_content)
+#                else:
+                    # Add test cases section if marker doesn't exist and no test cases section yet
+#                    body += f"\n\n### **Test Cases**\n\n{jira_content}"
+        
+        # First check if there's already a test cases section in the body
+        has_test_cases_section = re.search(r'### \*\*Test Cases\*\*', body) is not None
+        get_logger().debug(f"Has existing Test Cases section: {has_test_cases_section}")
+        
+        # Then check if we have test case markers in the body
+        has_test_case_markers = re.search(r'<!--\s*pr_agent:jira_test_cases\s*-->', body) is not None or 'pr_agent:jira_test_cases' in body
+        get_logger().debug(f"Has JIRA test case markers: {has_test_case_markers}")
+        
+        # Only process and add test cases if we have them, and either:
+        # 1. We have markers to replace, or
+        # 2. There's no existing test cases section
+        if jira_test_cases and isinstance(jira_test_cases, list) and (has_test_case_markers or not has_test_cases_section):
+            test_cases_formatted = []
+            for case in jira_test_cases:
+                if isinstance(case, dict):
+                    # Get key and name, using test_case_id as fallback for key
+                    test_key = case.get('key', case.get('test_case_id', ''))
+                    name = case.get('name', '')
+                    source = case.get('source', 'unknown').title()
+                    # Create a minimal representation of each test case
+                    case_str = f"- **{test_key}** ({source}): {name}"
+
+                    # Add objective if available (keep it brief - limit to 200 chars)
+                    if 'objective' in case:
+                        objective = str(case.get('objective'))
+                        # Limit objective length and clean up formatting
+                        if len(objective) > 200:
+                            objective = objective[:200] + "..."
+                        case_str += f"\n  - Objective: {objective}"
+
+                    test_cases_formatted.append(case_str)
+                else:
+                    test_cases_formatted.append(str(case).rstrip())
+            
+            if test_cases_formatted:
+                jira_content = '\n\n'.join(test_cases_formatted)
+                jira_content = f"{ai_header}{jira_content}"
+                
+                if has_test_case_markers:
+                    # Replace the marker if it exists
+                    body = body.replace('pr_agent:jira_test_cases', jira_content)
+                    get_logger().debug("Replaced JIRA test case markers with content")
+                elif not has_test_cases_section:
+                    # Add test cases section if no marker and no existing section
+                    body += f"\n\n### **Test Cases**\n\n{jira_content}"
+                    get_logger().debug("Added new Test Cases section")
+                else:
+                    get_logger().debug("JIRA test cases already present, no action needed")
+            else:
+                get_logger().debug("No formatted test cases to add")
+        else:
+            get_logger().debug("No JIRA test cases to process or already has test cases section")
+
+
         ai_walkthrough = self.data.get('pr_files')
         walkthrough_gfm = ""
         pr_file_changes = []
@@ -538,11 +710,6 @@ class PRDescription:
             except Exception as e:
                 get_logger().error(f"Failing to process walkthrough {self.pr_id}: {e}")
                 body = body.replace('pr_agent:walkthrough', "")
-
-        # Add support for pr_agent:diagram marker (plain and HTML comment formats)
-        ai_diagram = self.data.get('changes_diagram')
-        if ai_diagram:
-            body = re.sub(r'<!--\s*pr_agent:diagram\s*-->|pr_agent:diagram', ai_diagram, body)
 
         return title, body, walkthrough_gfm, pr_file_changes
 
@@ -556,11 +723,15 @@ class PRDescription:
         """
 
         # Iterate over the dictionary items and append the key and value to 'markdown_text' in a markdown format
+        markdown_text = ""
         # Don't display 'PR Labels'
         if 'labels' in self.data and self.git_provider.is_supported("get_labels"):
             self.data.pop('labels')
         if not get_settings().pr_description.enable_pr_type:
             self.data.pop('type')
+        for key, value in self.data.items():
+           markdown_text += f"## **{key}**\n\n"
+           markdown_text += f"{value}\n\n"
 
         # Remove the 'PR Title' key from the dictionary
         ai_title = self.data.pop('title', self.vars["title"])
@@ -576,10 +747,6 @@ class PRDescription:
         pr_body, changes_walkthrough = "", ""
         pr_file_changes = []
         for idx, (key, value) in enumerate(self.data.items()):
-            if key == 'changes_diagram':
-                pr_body += f"### {PRDescriptionHeader.DIAGRAM_WALKTHROUGH.value}\n\n"
-                pr_body += f"{value}\n\n"
-                continue
             if key == 'pr_files':
                 value = self.file_label_dict
             else:
@@ -598,25 +765,72 @@ class PRDescription:
                     pr_body += f'- `{filename}`: {description}\n'
                 if self.git_provider.is_supported("gfm_markdown"):
                     pr_body += "</details>\n"
-            elif 'pr_files' in key.lower() and get_settings().pr_description.enable_semantic_files_types: # 'File Walkthrough' section
-                changes_walkthrough_table, pr_file_changes = self.process_pr_files_prediction(changes_walkthrough, value)
-                if get_settings().pr_description.get('file_table_collapsible_open_by_default', False):
-                    initial_status = " open"
+            elif 'pr_files' in key.lower() and get_settings().pr_description.enable_semantic_files_types:
+                changes_walkthrough, pr_file_changes = self.process_pr_files_prediction(changes_walkthrough, value)
+                changes_walkthrough = f"{PRDescriptionHeader.CHANGES_WALKTHROUGH.value}\n{changes_walkthrough}"
+
+
+            # Special handling for jira_test_cases
+            elif key.lower().strip() == 'jira_test_cases':
+                get_logger().debug(f"Processing JIRA test cases in _prepare_pr_answer: key={key}, value={value}")
+
+                if isinstance(value, list) and value:  # Only process if there are actual test cases
+                    get_logger().debug(f"Found {len(value)} JIRA test cases to process")
+
+                    # Format jira test cases with better structure
+                    # Add a section header for test cases
+                    pr_body += "### **Test Cases**\n\n"
+                    test_cases_formatted = []
+                    for case in value:
+                        if isinstance(case, dict):
+                            # Get key and name, using test_case_id as fallback for key
+                            test_key = case.get('key', case.get('test_case_id', ''))
+                            name = case.get('name', '')
+                            source = case.get('source', 'unknown').title()
+                            # Create a minimal representation of each test case
+                            case_str = f"- **{test_key}** ({source}): {name}"
+
+                            # Add objective if available (keep it brief)
+#                            if 'objective' in case:
+#                               case_str += f"**Objective:** {case.get('objective')}\n\n"
+                            # Add objective if available (keep it brief - limit to 200 chars)
+                            if 'objective' in case:
+                                objective = str(case.get('objective'))
+                                # Limit objective length and clean up formatting
+                                if len(objective) > 200:
+                                    objective = objective[:200] + "..."
+                                case_str += f"\n  - Objective: {objective}"
+
+
+                            test_cases_formatted.append(case_str)
+                        else:
+                            test_cases_formatted.append(str(case).rstrip())
+                    
+                    value = '\n\n'.join(test_cases_formatted)
+                    pr_body += f"{value}\n"
+                    get_logger().debug(f"Added JIRA test cases to PR body: {len(test_cases_formatted)} cases")
                 else:
-                    initial_status = ""
-                changes_walkthrough = f"<details{initial_status}> <summary><h3> {PRDescriptionHeader.FILE_WALKTHROUGH.value}</h3></summary>\n\n"
-                changes_walkthrough += f"{changes_walkthrough_table}\n\n"
-                changes_walkthrough += "</details>\n\n"
+                    get_logger().debug(f"No valid JIRA test cases to process: value={value}, type={type(value)}")
             elif key.lower().strip() == 'description':
                 if isinstance(value, list):
-                    value = ', '.join(v.rstrip() for v in value)
-                value = value.replace('\n-', '\n\n-').strip() # makes the bullet points more readable by adding double space
+                    # Convert dicts to string, otherwise rstrip
+                    def stringify(v):
+                        if isinstance(v, dict):
+                            return yaml.dump(v, default_flow_style=False).strip()
+                        return str(v).rstrip()
+                    value = ', '.join(stringify(v) for v in value)
+                value = value.replace('\n-', '\n\n-').strip()  # makes the bullet points more readable by adding double space
                 pr_body += f"{value}\n"
             else:
                 # if the value is a list, join its items by comma
                 if isinstance(value, list):
-                    value = ', '.join(v.rstrip() for v in value)
+                    def stringify(v):
+                        if isinstance(v, dict):
+                            return yaml.dump(v, default_flow_style=False).strip()
+                        return str(v).rstrip()
+                    value = ', '.join(stringify(v) for v in value)
                 pr_body += f"{value}\n"
+
             if idx < len(self.data) - 1:
                 pr_body += "\n\n___\n\n"
 
@@ -640,19 +854,14 @@ class PRDescription:
                                          artifact={"file": file})
                     continue
                 filename = file['filename'].replace("'", "`").replace('"', '`')
-                changes_summary = file.get('changes_summary', "")
-                if not changes_summary:
-                    get_logger().warning(f"Empty changes summary in file label dict, skipping file",
-                                         artifact={"file": file})
-                    continue
-                changes_summary = changes_summary.strip()
+                changes_summary = file.get('changes_summary', "").strip()
                 changes_title = file['changes_title'].strip()
                 label = file.get('label').strip().lower()
                 if label not in file_label_dict:
                     file_label_dict[label] = []
                 file_label_dict[label].append((filename, changes_title, changes_summary))
             except Exception as e:
-                get_logger().exception(f"Error preparing file label dict {self.pr_id}")
+                get_logger().error(f"Error preparing file label dict {self.pr_id}: {e}")
                 pass
         return file_label_dict
 
@@ -732,7 +941,7 @@ class PRDescription:
             pr_body += """</tr></tbody></table>"""
 
         except Exception as e:
-            get_logger().error(f"Error processing pr files to markdown {self.pr_id}: {str(e)}")
+            get_logger().error(f"Error processing PR files to markdown {self.pr_id}: {str(e)}")
             pass
         return pr_body, pr_comments
 
@@ -788,21 +997,14 @@ def insert_br_after_x_chars(text: str, x=70):
     if count_chars_without_html(text) < x:
         return text
 
-    is_list = text.lstrip().startswith(("- ", "* "))
-
     # replace odd instances of ` with <code> and even instances of ` with </code>
     text = replace_code_tags(text)
 
-    # convert list items to <li> only if the text is identified as a list
-    if is_list:
-        # To handle lists that start with indentation
-        leading_whitespace = text[:len(text) - len(text.lstrip())]
-        body = text.lstrip()
-        body = "<li>" + body[2:]
-        text = leading_whitespace + body
-
-        text = text.replace("\n- ", '<br><li> ').replace("\n - ", '<br><li> ')
-        text = text.replace("\n* ", '<br><li> ').replace("\n * ", '<br><li> ')
+    # convert list items to <li>
+    if text.startswith("- ") or text.startswith("* "):
+        text = "<li>" + text[2:]
+    text = text.replace("\n- ", '<br><li> ').replace("\n - ", '<br><li> ')
+    text = text.replace("\n* ", '<br><li> ').replace("\n * ", '<br><li> ')
 
     # convert new lines to <br>
     text = text.replace("\n", '<br>')
@@ -842,13 +1044,7 @@ def insert_br_after_x_chars(text: str, x=70):
             is_inside_code = True
         if "</code>" in word:
             is_inside_code = False
-
-    processed_text = ''.join(new_text).strip()
-
-    if is_list:
-        processed_text = f"<ul>{processed_text}</ul>"
-
-    return processed_text
+    return ''.join(new_text).strip()
 
 
 def replace_code_tags(text):
